@@ -23,8 +23,8 @@ jobs:
                   applicationId 'app.expressive.keyboard'
                   minSdk 26
                   targetSdk 34
-                  versionCode 3
-                  versionName '1.2'
+                  versionCode 4
+                  versionName '1.3'
               }
               signingConfigs {
                   debug {
@@ -176,12 +176,13 @@ jobs:
                   ClipDescription d = clip.getDescription();
                   if (d.getExtras() != null && d.getExtras().getBoolean("android.content.extra.IS_SENSITIVE")) return;
                   CharSequence text = clip.getItemAt(0).getText();
-                  if (text == null || text.length() == 0 || text.length() > 5000) return;
+                  if (text == null || text.length() == 0 || text.length() > 100000) return;
                   List<String> list = history();
                   list.remove(text.toString());
                   list.add(0, text.toString());
                   while (list.size() > 15) list.remove(list.size() - 1);
                   p.edit().putString("history", new JSONArray(list).toString()).apply();
+                  if (panel != null && panel.clipboard && panel.getVisibility() == View.VISIBLE) panel.show(board.c);
               }
 
               boolean secret() {
