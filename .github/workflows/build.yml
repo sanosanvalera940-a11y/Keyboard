@@ -1,0 +1,436 @@
+name: APK
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create project
+        run: |
+          cat > settings.gradle <<'END_OF_FILE'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          END_OF_FILE
+          mkdir -p app
+          cat > app/build.gradle <<'END_OF_FILE'
+          plugins { id 'com.android.application' version '8.7.3' }
+          android {
+              namespace 'app.expressive.keyboard'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'app.expressive.keyboard'
+                  minSdk 26
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+          }
+          END_OF_FILE
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'END_OF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application android:label="Expressive keyboard" android:theme="@android:style/Theme.DeviceDefault">
+                  <activity android:name=".SettingsActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".KeyboardService" android:exported="true"
+                      android:permission="android.permission.BIND_INPUT_METHOD">
+                      <intent-filter><action android:name="android.view.InputMethod" /></intent-filter>
+                      <meta-data android:name="android.view.im" android:resource="@xml/method" />
+                  </service>
+              </application>
+          </manifest>
+          END_OF_FILE
+          mkdir -p app/src/main/res/xml
+          cat > app/src/main/res/xml/method.xml <<'END_OF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <input-method xmlns:android="http://schemas.android.com/apk/res/android"
+              android:settingsActivity="app.expressive.keyboard.SettingsActivity" />
+          END_OF_FILE
+          mkdir -p app/src/main/java/app/expressive/keyboard
+          cat > app/src/main/java/app/expressive/keyboard/KeyboardService.java <<'END_OF_FILE'
+          package app.expressive.keyboard;
+
+          import android.content.SharedPreferences;
+          import android.content.res.Configuration;
+          import android.graphics.Canvas;
+          import android.graphics.Paint;
+          import android.graphics.Path;
+          import android.graphics.RectF;
+          import android.inputmethodservice.InputMethodService;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.text.InputType;
+          import android.view.HapticFeedbackConstants;
+          import android.view.KeyEvent;
+          import android.view.MotionEvent;
+          import android.view.View;
+          import android.view.inputmethod.EditorInfo;
+          import android.view.inputmethod.InputConnection;
+          import java.util.ArrayList;
+          import java.util.List;
+
+          public class KeyboardService extends InputMethodService {
+              private Board board;
+
+              @Override public View onCreateInputView() { board = new Board(); return board; }
+
+              @Override public void onStartInputView(EditorInfo info, boolean restarting) {
+                  super.onStartInputView(info, restarting);
+                  int type = info.inputType & InputType.TYPE_MASK_CLASS;
+                  board.symbols = type == InputType.TYPE_CLASS_NUMBER || type == InputType.TYPE_CLASS_PHONE;
+                  board.reload();
+                  board.autoShift();
+              }
+
+              static class Key {
+                  final String text; final float weight; final RectF r = new RectF();
+                  Key(String t, float w) { text = t; weight = w; }
+              }
+
+              class Board extends View {
+                  final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+                  final Handler handler = new Handler(Looper.getMainLooper());
+                  final List<List<Key>> rows = new ArrayList<>();
+                  boolean russian = true, symbols = false, shift = false, caps = false, longDone = false;
+                  long lastShift = 0;
+                  int shape = 0;
+                  int[] c;
+                  Key down;
+
+                  final Runnable repeat = new Runnable() {
+                      @Override public void run() { delete(); handler.postDelayed(this, 50); }
+                  };
+                  final Runnable longPress = () -> {
+                      if (down == null) return;
+                      String alt = alt(down.text);
+                      if (alt != null) {
+                          commit(shift || caps ? alt.toUpperCase() : alt);
+                          longDone = true;
+                          performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
+                      }
+                  };
+
+                  Board() { super(KeyboardService.this); reload(); }
+
+                  String alt(String t) {
+                      if (t.equals("е")) return "ё";
+                      if (t.equals("ь")) return "ъ";
+                      return null;
+                  }
+
+                  void reload() {
+                      SharedPreferences p = getSharedPreferences("kb", MODE_PRIVATE);
+                      shape = p.getInt("shape", 0);
+                      c = Theme.colors(KeyboardService.this, p.getInt("color", 0));
+                      build();
+                  }
+
+                  void row(String chars, String before, String after) {
+                      List<Key> list = new ArrayList<>();
+                      if (before != null) list.add(new Key(before, 1.3f));
+                      for (int i = 0; i < chars.length(); i++) list.add(new Key(String.valueOf(chars.charAt(i)), 1f));
+                      if (after != null) list.add(new Key(after, 1.3f));
+                      rows.add(list);
+                  }
+
+                  void build() {
+                      rows.clear();
+                      row("1234567890", null, null);
+                      if (symbols) {
+                          row("@#₽_&-+()/", null, null);
+                          row("*\"':;!?«»", null, null);
+                          row("=%<>[]{}", "😊", "DEL");
+                      } else if (russian) {
+                          row("йцукенгшщзх", null, null);
+                          row("фывапролджэ", null, null);
+                          row("ячсмитьбю", "SHIFT", "DEL");
+                      } else {
+                          row("qwertyuiop", null, null);
+                          row("asdfghjkl", null, null);
+                          row("zxcvbnm", "SHIFT", "DEL");
+                      }
+                      List<Key> last = new ArrayList<>();
+                      last.add(new Key(symbols ? "ABC" : "?123", 1.5f));
+                      last.add(new Key("LANG", 1.1f));
+                      last.add(new Key(",", 1f));
+                      last.add(new Key("SPACE", 4.4f));
+                      last.add(new Key(".", 1f));
+                      last.add(new Key("ENTER", 1.6f));
+                      rows.add(last);
+                      requestLayout();
+                      invalidate();
+                  }
+
+                  float dp(float v) { return v * getResources().getDisplayMetrics().density; }
+
+                  float rowHeight() {
+                      boolean land = getResources().getConfiguration().orientation == Configuration.ORIENTATION_LANDSCAPE;
+                      return dp(land ? 38 : 54);
+                  }
+
+                  @Override protected void onMeasure(int w, int h) {
+                      setMeasuredDimension(MeasureSpec.getSize(w), (int) (rowHeight() * 5 + dp(10)));
+                  }
+
+                  @Override protected void onDraw(Canvas canvas) {
+                      canvas.drawColor(c[0]);
+                      float y = dp(5), h = rowHeight();
+                      for (List<Key> list : rows) {
+                          float total = 0;
+                          for (Key k : list) total += k.weight;
+                          float unit = (getWidth() - dp(6)) / Math.max(total, 10f);
+                          float x = (getWidth() - unit * total) / 2;
+                          for (Key k : list) {
+                              k.r.set(x + dp(2), y + dp(3), x + unit * k.weight - dp(2), y + h - dp(3));
+                              drawKey(canvas, k);
+                              x += unit * k.weight;
+                          }
+                          y += h;
+                      }
+                  }
+
+                  void drawKey(Canvas canvas, Key k) {
+                      String t = k.text;
+                      boolean accent = t.equals("ENTER") || (t.equals("SHIFT") && (shift || caps));
+                      boolean special = t.length() > 1 && !t.equals("😊");
+                      int bg = accent ? c[3] : special ? c[2] : c[1];
+                      int fg = accent ? c[5] : c[4];
+                      if (k == down) { bg = c[3]; fg = c[5]; }
+                      paint.setColor(bg);
+                      float radius = shape == 1 ? k.r.height() / 2 : dp(10);
+                      if (k == down || (shape == 2 && t.equals("ENTER"))) {
+                          flower(canvas, k.r.centerX(), k.r.centerY(), Math.max(k.r.width(), k.r.height()) * 0.55f);
+                      } else {
+                          canvas.drawRoundRect(k.r, radius, radius, paint);
+                      }
+                      String label = t;
+                      if (t.equals("SHIFT")) label = caps ? "⇪" : "⇧";
+                      else if (t.equals("DEL")) label = "⌫";
+                      else if (t.equals("ENTER")) label = "↵";
+                      else if (t.equals("LANG")) label = russian ? "EN" : "RU";
+                      else if (t.equals("SPACE")) label = russian ? "Русский" : "English";
+                      else if (t.length() == 1 && (shift || caps)) label = t.toUpperCase();
+                      paint.setColor(fg);
+                      paint.setTextAlign(Paint.Align.CENTER);
+                      paint.setTextSize(dp(label.length() > 1 ? 15 : 22));
+                      canvas.drawText(label, k.r.centerX(), k.r.centerY() - (paint.ascent() + paint.descent()) / 2, paint);
+                      String alt = alt(t);
+                      if (alt != null) {
+                          paint.setTextSize(dp(10));
+                          canvas.drawText(alt, k.r.right - dp(7), k.r.top + dp(12), paint);
+                      }
+                  }
+
+                  void flower(Canvas canvas, float cx, float cy, float radius) {
+                      Path path = new Path();
+                      for (int i = 0; i <= 120; i++) {
+                          double a = Math.PI * 2 * i / 120;
+                          double r = radius * (1 + 0.09 * Math.cos(8 * a));
+                          float x = cx + (float) (r * Math.cos(a)), y = cy + (float) (r * Math.sin(a));
+                          if (i == 0) path.moveTo(x, y); else path.lineTo(x, y);
+                      }
+                      path.close();
+                      canvas.drawPath(path, paint);
+                  }
+
+                  Key find(float x, float y) {
+                      Key best = null;
+                      float bestDistance = Float.MAX_VALUE;
+                      for (List<Key> list : rows) for (Key k : list) {
+                          float dx = Math.max(0, Math.max(k.r.left - x, x - k.r.right));
+                          float dy = Math.max(0, Math.max(k.r.top - y, y - k.r.bottom));
+                          float d = dx * dx + dy * dy;
+                          if (d < bestDistance) { bestDistance = d; best = k; }
+                      }
+                      return best;
+                  }
+
+                  @Override public boolean onTouchEvent(MotionEvent e) {
+                      int action = e.getActionMasked();
+                      int i = e.getActionIndex();
+                      if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) {
+                          release();
+                          down = find(e.getX(i), e.getY(i));
+                          if (down == null) return true;
+                          longDone = false;
+                          pointer = e.getPointerId(i);
+                          performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+                          if (down.text.equals("DEL")) { delete(); handler.postDelayed(repeat, 400); }
+                          else handler.postDelayed(longPress, 350);
+                      } else if ((action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_POINTER_UP)
+                              && e.getPointerId(i) == pointer) {
+                          release();
+                      } else if (action == MotionEvent.ACTION_CANCEL) {
+                          stop();
+                          down = null;
+                      }
+                      invalidate();
+                      return true;
+                  }
+
+                  int pointer = -1;
+
+                  void stop() { handler.removeCallbacks(repeat); handler.removeCallbacks(longPress); }
+
+                  void release() {
+                      stop();
+                      Key k = down;
+                      down = null;
+                      if (k != null && !longDone && !k.text.equals("DEL")) press(k.text);
+                      invalidate();
+                  }
+
+                  void press(String t) {
+                      switch (t) {
+                          case "SHIFT":
+                              long now = System.currentTimeMillis();
+                              if (caps) { caps = false; shift = false; }
+                              else if (shift && now - lastShift < 400) { caps = true; }
+                              else shift = !shift;
+                              lastShift = now;
+                              break;
+                          case "?123": symbols = true; build(); break;
+                          case "ABC": symbols = false; build(); break;
+                          case "LANG": russian = !russian; symbols = false; build(); break;
+                          case "SPACE": commit(" "); autoShift(); break;
+                          case "ENTER": enter(); break;
+                          default: commit(shift || caps ? t.toUpperCase() : t);
+                      }
+                  }
+
+                  void commit(String s) {
+                      InputConnection ic = getCurrentInputConnection();
+                      if (ic == null) return;
+                      ic.commitText(s, 1);
+                      if (!s.equals(" ")) shift = false;
+                      invalidate();
+                  }
+
+                  void delete() { sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL); }
+
+                  void enter() {
+                      EditorInfo info = getCurrentInputEditorInfo();
+                      InputConnection ic = getCurrentInputConnection();
+                      if (info == null || ic == null) return;
+                      int a = info.imeOptions & EditorInfo.IME_MASK_ACTION;
+                      boolean noAction = (info.imeOptions & EditorInfo.IME_FLAG_NO_ENTER_ACTION) != 0;
+                      if (!noAction && a != EditorInfo.IME_ACTION_NONE && a != EditorInfo.IME_ACTION_UNSPECIFIED)
+                          ic.performEditorAction(a);
+                      else sendDownUpKeyEvents(KeyEvent.KEYCODE_ENTER);
+                  }
+
+                  void autoShift() {
+                      InputConnection ic = getCurrentInputConnection();
+                      EditorInfo info = getCurrentInputEditorInfo();
+                      if (ic != null && info != null) shift = ic.getCursorCapsMode(info.inputType) != 0;
+                      invalidate();
+                  }
+              }
+          }
+          END_OF_FILE
+          mkdir -p app/src/main/java/app/expressive/keyboard
+          cat > app/src/main/java/app/expressive/keyboard/Theme.java <<'END_OF_FILE'
+          package app.expressive.keyboard;
+
+          import android.content.Context;
+          import android.os.Build;
+
+          public final class Theme {
+              /** background, key, special key, accent, text, text on accent */
+              static int[] colors(Context c, int choice) {
+                  if (choice == 0 && Build.VERSION.SDK_INT >= 31) {
+                      return new int[] {
+                          c.getColor(android.R.color.system_neutral1_900),
+                          c.getColor(android.R.color.system_accent1_800),
+                          c.getColor(android.R.color.system_accent1_700),
+                          c.getColor(android.R.color.system_accent1_100),
+                          c.getColor(android.R.color.system_accent1_50),
+                          c.getColor(android.R.color.system_accent1_900)
+                      };
+                  }
+                  if (choice == 2) return new int[] {0xFF1B1025, 0xFF3A2350, 0xFF573478, 0xFFE9C8FF, 0xFFF8EDFF, 0xFF2A0F40};
+                  if (choice == 3) return new int[] {0xFF221805, 0xFF4A3A0C, 0xFF6E5710, 0xFFFFE08A, 0xFFFFF4D0, 0xFF2A2000};
+                  return new int[] {0xFF06211A, 0xFF0C3D30, 0xFF0F7357, 0xFF9CFAD3, 0xFFD6FFEE, 0xFF00291D};
+              }
+          }
+          END_OF_FILE
+          mkdir -p app/src/main/java/app/expressive/keyboard
+          cat > app/src/main/java/app/expressive/keyboard/SettingsActivity.java <<'END_OF_FILE'
+          package app.expressive.keyboard;
+
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.os.Bundle;
+          import android.provider.Settings;
+          import android.view.inputmethod.InputMethodManager;
+          import android.widget.Button;
+          import android.widget.EditText;
+          import android.widget.LinearLayout;
+          import android.widget.ScrollView;
+          import android.widget.TextView;
+
+          public class SettingsActivity extends Activity {
+              @Override protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  LinearLayout box = new LinearLayout(this);
+                  box.setOrientation(LinearLayout.VERTICAL);
+                  box.setPadding(40, 40, 40, 40);
+                  button(box, "1. Включить клавиатуру", () -> startActivity(new Intent(Settings.ACTION_INPUT_METHOD_SETTINGS)));
+                  button(box, "2. Выбрать клавиатуру", () -> getSystemService(InputMethodManager.class).showInputMethodPicker());
+                  title(box, "Цвет (после выбора скройте и откройте клавиатуру)");
+                  String[] colors = {"Из обоев (Android 12+)", "Мятный", "Фиолетовый", "Жёлтый"};
+                  for (int i = 0; i < colors.length; i++) option(box, colors[i], "color", i);
+                  title(box, "Форма клавиш");
+                  String[] shapes = {"Скруглённые", "Круглые", "Цветок на Enter"};
+                  for (int i = 0; i < shapes.length; i++) option(box, shapes[i], "shape", i);
+                  EditText test = new EditText(this);
+                  test.setHint("Проверьте клавиатуру здесь…");
+                  box.addView(test);
+                  ScrollView scroll = new ScrollView(this);
+                  scroll.setFitsSystemWindows(true);
+                  scroll.addView(box);
+                  setContentView(scroll);
+              }
+
+              private void title(LinearLayout box, String text) {
+                  TextView v = new TextView(this);
+                  v.setText(text);
+                  v.setPadding(0, 40, 0, 10);
+                  box.addView(v);
+              }
+
+              private void option(LinearLayout box, String text, String key, int value) {
+                  button(box, text, () -> getSharedPreferences("kb", MODE_PRIVATE).edit().putInt(key, value).apply());
+              }
+
+              private void button(LinearLayout box, String text, Runnable action) {
+                  Button b = new Button(this);
+                  b.setText(text);
+                  b.setOnClickListener(v -> action.run());
+                  box.addView(b);
+              }
+          }
+          END_OF_FILE
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: keyboard-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
